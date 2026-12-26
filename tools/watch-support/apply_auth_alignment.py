@@ -21,6 +21,19 @@ rust-core/vendor/isideload, Sidelight docs/sign-in.md + apple-changes.md):
    identifier and no adi blob instead of failing the sign-in.
 4. SMS code request: HTTP 412 with Apple's open challenge means the text
    was sent (Sidelight); treating non-200 as failure loops sign-in.
+5. Pending ADI session (-45063, observed on device): provisioning is
+   startProvision (server runs ADIProvisioningStart, WebSocket held open)
+   -> PTM/TK fetch from Apple -> endProvision. When PTM/TK answers 401,
+   endProvision never runs and the held WebSocket is never closed, so the
+   server-side ADI session stays pending and every later start fails
+   -45063 "Pending ADI session" -- including our identity retries, which
+   is how a refused identity became a permanently broken sign-in. Every
+   failed fetch now closes dangling provisioning WebSockets (the dispose
+   equivalent; server ends the ADI session on disconnect), clears the
+   remote cache, and fetches are serialized so provisioning sessions can
+   never overlap. -45063 itself is retryable after cleanup + teardown
+   pause. SideInstaller avoids this by dropping the connection per
+   identity attempt.
 
 s2k/s2k_fo handling and lowercase Apple ID already match upstream.
 """
@@ -108,6 +121,129 @@ def apply_sidesign(sign):
             '            let reason = errorMsg ?? HTTPStatusCodes.localizedDescription(for: statusCode)\n'
             '            debugLog("[SideSign] sendPhone2FACodeRequest failed (HTTP \\(statusCode)): \\(reason)")\n')
 
+    # 5a. Dispose pending remote ADI sessions: expose cancellation, close
+    # any leaked session before starting a new one, and time out a stalled
+    # provisioning WebSocket so it cannot pend forever.
+    replace(sign, 'Sources/Anisette/RemoteAnisetteDataProvider.swift',
+            '    private static let sessionManager = ProvisioningSessionManager()\n',
+            '    private static let sessionManager = ProvisioningSessionManager()\n'
+            '\n'
+            '    /// Close provisioning WebSockets left open by a failed flow. The\n'
+            '    /// server ends its ADI session on disconnect; without this the\n'
+            '    /// session stays pending and later starts fail -45063.\n'
+            '    public static func cancelPendingProvisioningSessions() {\n'
+            '        sessionManager.cancelAll()\n'
+            '    }\n')
+    replace(sign, 'Sources/Anisette/RemoteAnisetteDataProvider.swift',
+            '    ) async throws -> (cpim: Data, session: UInt32) {\n'
+            '        let baseURL =',
+            '    ) async throws -> (cpim: Data, session: UInt32) {\n'
+            '        // Fetches are serialized upstream, so any session still open\n'
+            '        // here leaked from a failed flow; end it before starting.\n'
+            '        Self.cancelPendingProvisioningSessions()\n'
+            '        let baseURL =')
+    replace(sign, 'Sources/Anisette/RemoteAnisetteDataProvider.swift',
+            '        let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)\n'
+            '        webSocketTask.resume()\n',
+            '        let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)\n'
+            '        webSocketTask.resume()\n'
+            '        let timeoutTask = Task {\n'
+            '            try? await Task.sleep(nanoseconds: 30_000_000_000)\n'
+            '            webSocketTask.cancel(with: .goingAway, reason: nil)\n'
+            '        }\n'
+            '        defer { timeoutTask.cancel() }\n')
+    replace(sign, 'Sources/Anisette/RemoteAnisetteDataProvider.swift',
+            '        defer {\n'
+            '            webSocketTask.cancel(with: .normalClosure, reason: nil)\n'
+            '        }\n',
+            '        let timeoutTask = Task {\n'
+            '            try? await Task.sleep(nanoseconds: 30_000_000_000)\n'
+            '            webSocketTask.cancel(with: .goingAway, reason: nil)\n'
+            '        }\n'
+            '        defer {\n'
+            '            timeoutTask.cancel()\n'
+            '            webSocketTask.cancel(with: .normalClosure, reason: nil)\n'
+            '        }\n')
+
+    # 5b. Serialize anisette fetches (provisioning sessions must never
+    # overlap, across manager instances) and dispose pending sessions +
+    # cached identity data on every failure path.
+    replace(sign, 'Sources/Anisette/AnisetteDataManager.swift',
+            '    public func clearCache() {\n'
+            '        remoteCache = nil\n'
+            '    }\n',
+            '    public func clearCache() {\n'
+            '        remoteCache = nil\n'
+            '    }\n'
+            '\n'
+            '    /// End any remote ADI provisioning session left pending by a\n'
+            '    /// failed flow (see RemoteAnisetteDataProvider).\n'
+            '    public static func cancelPendingProvisioning() {\n'
+            '        RemoteAnisetteDataProvider.cancelPendingProvisioningSessions()\n'
+            '    }\n'
+            '\n'
+            '    private static let fetchGateLock = NSLock()\n'
+            '    private static var fetchInFlight = false\n'
+            '    private static var fetchWaiters: [CheckedContinuation<Void, Never>] = []\n'
+            '\n'
+            '    private static func acquireFetchGate() async {\n'
+            '        await withCheckedContinuation { continuation in\n'
+            '            fetchGateLock.lock()\n'
+            '            if fetchInFlight {\n'
+            '                fetchWaiters.append(continuation)\n'
+            '                fetchGateLock.unlock()\n'
+            '            } else {\n'
+            '                fetchInFlight = true\n'
+            '                fetchGateLock.unlock()\n'
+            '                continuation.resume()\n'
+            '            }\n'
+            '        }\n'
+            '    }\n'
+            '\n'
+            '    private static func releaseFetchGate() {\n'
+            '        fetchGateLock.lock()\n'
+            '        if fetchWaiters.isEmpty {\n'
+            '            fetchInFlight = false\n'
+            '            fetchGateLock.unlock()\n'
+            '        } else {\n'
+            '            let next = fetchWaiters.removeFirst()\n'
+            '            fetchGateLock.unlock()\n'
+            '            next.resume()\n'
+            '        }\n'
+            '    }\n')
+    replace(sign, 'Sources/Anisette/AnisetteDataManager.swift',
+            '        guard let resolvedMode = mode ?? self.activeMode else {\n'
+            '            throw AnisetteError.modeNotConfigured\n'
+            '        }\n',
+            '        guard let resolvedMode = mode ?? self.activeMode else {\n'
+            '            throw AnisetteError.modeNotConfigured\n'
+            '        }\n'
+            '\n'
+            '        await Self.acquireFetchGate()\n'
+            '        defer { Self.releaseFetchGate() }\n')
+    replace(sign, 'Sources/Anisette/AnisetteDataManager.swift',
+            '            return (anisetteData, newBlob)\n'
+            '        } catch {\n'
+            '            if case .remote(let serverURL) = resolvedMode, remoteCache?.serverURL == serverURL {\n'
+            '                remoteCache = nil\n'
+            '            }\n',
+            '            Self.cancelPendingProvisioning()\n'
+            '            return (anisetteData, newBlob)\n'
+            '        } catch {\n'
+            '            // Provisioning may have started an ADI session that never\n'
+            '            // reached endProvision (e.g. PTM/TK HTTP 401). Dispose it\n'
+            '            // or every later start fails -45063 pending session, and\n'
+            '            // drop cached data tied to the failed identity.\n'
+            '            Self.cancelPendingProvisioning()\n'
+            '            remoteCache = nil\n'
+            '            if case .remote = resolvedMode {} else {\n'
+            '                // On-device provisioning keeps ADI session state in\n'
+            '                // the provisioning directory; a failed flow can leave\n'
+            '                // it pending there too, so reset it for the retry.\n'
+            '                try? FileManager.default.removeItem(at: provisioningDir)\n'
+            '                try? FileManager.default.createDirectory(at: provisioningDir, withIntermediateDirectories: true)\n'
+            '            }\n')
+
 
 def apply_sidestore(root):
     replace(root, 'SideStore/Core/Anisette/AnisetteProvider.swift',
@@ -143,9 +279,13 @@ def apply_sidestore(root):
             '                let description = "\\(error)"\n'
             '                let refusedIdentity = description.contains("401") || description.contains("-45061")\n'
             '                    || description.contains("GetHeadersError") || description.contains("-29004")\n'
+            '                    || description.contains("-45063") || description.contains("Pending ADI")\n'
             '                guard refusedIdentity, identityAttempt < 9 else { throw error }\n'
             '                lastProvisioningError = error\n'
             '                debugLog("[AnisetteProvider] Identity refused (\\(description)); trying a fresh machine identity")\n'
+            '                provider.clearCache()\n'
+            '                SideSign.AnisetteDataManager.cancelPendingProvisioning()\n'
+            '                try? await Task.sleep(nanoseconds: 1_000_000_000)\n'
             '                identifier = UUID()\n'
             '                existingBlob = nil\n'
             '            }\n'
@@ -177,11 +317,15 @@ def apply_sidestore(root):
             '                let description = "\\(error)"\n'
             '                let refused = description.contains("-29004")\n'
             '                let badIdentity = description.contains("-22410") || description.contains("-45061")\n'
-            '                guard (refused && identityResets < 10) || (badIdentity && identityResets < 1) else { throw error }\n'
+            '                    || description.contains("-45063") || description.contains("Pending ADI")\n'
+            '                guard (refused && identityResets < 10) || (badIdentity && identityResets < 3) else { throw error }\n'
             '                identityResets += 1\n'
             '                debugLog("[SignInOperation] Machine identity refused (\\(description)); resetting anisette identity (attempt \\(identityResets))")\n'
             '                AnisetteConfigManager.shared.anisetteAdiBlob = nil\n'
             '                AnisetteConfigManager.shared.anisetteIdentifier = nil\n'
+            '                SideSign.AnisetteDataManager.shared.clearCache()\n'
+            '                SideSign.AnisetteDataManager.cancelPendingProvisioning()\n'
+            '                try? await Task.sleep(nanoseconds: 1_000_000_000)\n'
             '            }\n'
             '        }\n'
             '    }\n'
