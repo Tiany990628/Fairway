@@ -149,7 +149,7 @@ def apply_sidestore(root):
             '        throw lastProvisioningError ?? AnisetteError.allServersFailed\n'
             '    }\n'
             '\n'
-            '    private static func fetchRemoteOnce(provider: SideSign.AnisetteDataManager, servers: [URL], startIndex: Int, identifier: UUID, existingBlob: Data?, headers: AnisetteRequestHeaders, handler: AnisetteServerHandler?) async throws -> ALTAnisetteData {\n'
+            '    private static func fetchRemoteOnce(provider: SideSign.AnisetteDataManager, servers: [URL], startIndex: Int, identifier: UUID, existingBlob: Data?, headers: SideSign.AnisetteRequestHeaders, handler: AnisetteServerHandler?) async throws -> ALTAnisetteData {\n'
             '        let (anisetteData, newAdiBlob) = try await provider.fetchAnisetteDataWithFailover(\n')
 
     # 3b. SRP refusal of the machine identity (-29004, or bad identity
