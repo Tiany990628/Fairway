@@ -5,7 +5,7 @@
 //! credential operation occurs, and the UDID is only returned to the caller
 //! on-device; it is never logged here.
 use std::{ffi::{c_char, CString}, ptr::null_mut, time::Duration};
-use idevice::{IdeviceError, companion_proxy::CompanionProxy};
+use idevice::{IdeviceError, RsdService, companion_proxy::CompanionProxy};
 use crate::{core_device_proxy::AdapterHandle, rsd::RsdHandshakeHandle,
     IdeviceFfiError, ffi_err, run_sync_local};
 
