@@ -172,7 +172,7 @@ def apply_sidesign(sign):
             '        let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)\n'
             '        webSocketTask.resume()\n'
             '        let timeoutTask = Task {\n'
-            '            try? await Task.sleep(nanoseconds: 120_000_000_000)\n'
+            '            try? await Task.sleep(nanoseconds: 15_000_000_000)\n'
             '            webSocketTask.cancel(with: .goingAway, reason: nil)\n'
             '        }\n'
             '        defer { timeoutTask.cancel() }\n')
@@ -181,7 +181,7 @@ def apply_sidesign(sign):
             '            webSocketTask.cancel(with: .normalClosure, reason: nil)\n'
             '        }\n',
             '        let timeoutTask = Task {\n'
-            '            try? await Task.sleep(nanoseconds: 120_000_000_000)\n'
+            '            try? await Task.sleep(nanoseconds: 15_000_000_000)\n'
             '            webSocketTask.cancel(with: .goingAway, reason: nil)\n'
             '        }\n'
             '        defer {\n'
@@ -299,7 +299,8 @@ def apply_sidestore(root):
             '        // surface during provisioning (PTM/TK HTTP 401, -45061). Offer\n'
             '        // fresh identities before giving up (SideInstaller tries 20).\n'
             '        var lastProvisioningError: Error?\n'
-            '        for identityAttempt in 0..<20 {\n'
+            '        let provisionDeadline = Date().addingTimeInterval(60)\n'
+            '        for identityAttempt in 0..<8 {\n'
             '            do {\n'
             '                let result = try await fetchRemoteOnce(provider: provider, servers: servers, startIndex: startIndex, identifier: identifier, existingBlob: existingBlob, headers: headers, handler: handler)\n'
             '                if identityAttempt > 0 {\n'
@@ -313,12 +314,13 @@ def apply_sidestore(root):
             '                    || description.contains("-45063") || description.contains("Pending ADI")\n'
             '                    || description.contains("cancelled") || description.contains("-999")\n'
                     '                    || description.contains("-1011") || description.contains("bad response") || description.contains("503")\n'
-            '                guard refusedIdentity, identityAttempt < 19 else { throw error }\n'
+            '                guard refusedIdentity, identityAttempt < 7, Date() < provisionDeadline else { throw error }\n'
             '                lastProvisioningError = error\n'
             '                debugLog("[AnisetteProvider] Identity refused (\\(description)); trying a fresh machine identity")\n'
+            '                NotificationCenter.default.post(name: Notification.Name("SideStoreSignInProgress"), object: "準備身分 \\(identityAttempt + 2)/8")\n'
             '                provider.clearCache()\n'
             '                SideSign.AnisetteDataManager.cancelPendingProvisioning()\n'
-            '                try? await Task.sleep(nanoseconds: 1_000_000_000)\n'
+            '                try? await Task.sleep(nanoseconds: 300_000_000)\n'
             '                identifier = UUID()\n'
             '                existingBlob = nil\n'
             '            }\n'
@@ -343,6 +345,7 @@ def apply_sidestore(root):
             '        // identity can answer -22410 / -45061; make a fresh identity and\n'
             '        // sign in again instead of failing (SideInstaller/Sidelight).\n'
             '        var identityResets = 0\n'
+            '        let signInDeadline = Date().addingTimeInterval(90)\n'
             '        while true {\n'
             '            do {\n'
             '                return try await self.signInOnce(appleID: appleID, password: password)\n'
@@ -353,14 +356,16 @@ def apply_sidestore(root):
             '                    || description.contains("-45063") || description.contains("Pending ADI")\n'
             '                    || description.contains("cancelled") || description.contains("-20970")\n'
                     '                    || description.contains("-1011") || description.contains("bad response") || description.contains("503")\n'
-            '                guard (refused && identityResets < 20) || (badIdentity && identityResets < 3) else { throw error }\n'
+            '                if Date() >= signInDeadline { throw NSError(domain: "SideStoreSignIn", code: -1001, userInfo: [NSLocalizedDescriptionKey: "登入逾時（90 秒）：\\(description)"]) }\n'
+            '                guard (refused && identityResets < 8) || (badIdentity && identityResets < 2) else { throw error }\n'
             '                identityResets += 1\n'
             '                debugLog("[SignInOperation] Machine identity refused (\\(description)); resetting anisette identity (attempt \\(identityResets))")\n'
+            '                NotificationCenter.default.post(name: Notification.Name("SideStoreSignInProgress"), object: "登入中・換身分 \\(identityResets)/8")\n'
             '                AnisetteConfigManager.shared.anisetteAdiBlob = nil\n'
             '                AnisetteConfigManager.shared.anisetteIdentifier = nil\n'
             '                SideSign.AnisetteDataManager.shared.clearCache()\n'
             '                SideSign.AnisetteDataManager.cancelPendingProvisioning()\n'
-            '                try? await Task.sleep(nanoseconds: 1_000_000_000)\n'
+            '                try? await Task.sleep(nanoseconds: 300_000_000)\n'
             '            }\n'
             '        }\n'
             '    }\n'
@@ -389,6 +394,15 @@ def apply_sidestore(root):
     replace(root, 'SideStore/AppConstants.swift',
             '            public static let defaultServerURL     = "https://ani.sidestore.io"\n',
             '            public static let defaultServerURL     = "https://new.ani.sidestore.io"\n')
+
+    # 7. Progress text on sign-in button + 90s cap (perf: siboot ~1min).
+    replace(root, 'AltStore/Authentication/AuthenticationViewController.swift',
+            '        self.signInButton.isIndicatingActivity = true\n',
+            '        self.signInButton.isIndicatingActivity = true\n'
+            '        self.signInButton.setTitle("登入中…", for: .normal)\n'
+            '        NotificationCenter.default.addObserver(forName: Notification.Name("SideStoreSignInProgress"), object: nil, queue: .main) { [weak self] note in\n'
+            '            if let text = note.object as? String { self?.signInButton.setTitle(text, for: .normal) }\n'
+            '        }\n')
 
     # 6d. Toast shows error domain/code so a screenshot is diagnosable.
     replace(root, 'AltStore/Authentication/AuthenticationViewController.swift',
