@@ -53,6 +53,7 @@ jobs:
           python3 tools/watch-support/apply_os_recovery.py build/SideStore
           python3 tools/watch-support/apply_english.py build/SideStore
           python3 tools/watch-support/apply_auto_udid.py build/SideStore build/SideStore/NativeIDeviceSource
+          python3 tools/watch-support/apply_livecontainer_fallback.py build/SideStore
       - name: Native Watch unit tests
         working-directory: build/SideStore/NativeIDeviceSource
         env:
