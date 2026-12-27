@@ -70,6 +70,32 @@ rust-core/vendor/isideload, Sidelight docs/sign-in.md + apple-changes.md):
    skipping it for the rest of the run. Incorporation per SideInstaller
    License (non-commercial, attribution in SIDEINSTALLER-NOTICE.md).
 
+9. All 8 servers + SPIM identity diff (observed on device 2026-12-27):
+   ani.iloader.app and new.ani.sidestore.io each refused 20 identities
+   and the loop stopped (AppleRefusals two-server rule), ending on
+   "Apple SPIM endpoint returned HTTP 503" (AnisetteError 5). The
+   remaining servers report different libraries/clients (jkcoxson
+   newerMac, Windows ADI), so keep going through all 8; SPIM 503 is
+   a refused-identity answer, retryable on the next identity/server.
+   Remaining diff vs SideInstaller found by source comparison:
+   - X-Apple-I-MD-LU: AnisetteKit default is a constant (...0001) for
+     every identity; SideInstaller sends hex(SHA256(keychain_identifier))
+     and device id is that identifier as a lowercase UUID. SPIM/PTM-TK
+     and sign-in now present LU/device derived from our identifier.
+   - Accept: AnisetteKit */*; SideInstaller text/x-xml-plist.
+   - adi.pb: SideInstaller keeps one provisioned identity per ADI
+     library and reuses it on same-library servers; ours is a single
+     blob cleared with the identifier on every refusal, so each
+     attempt re-provisions (SPIM every time). A stale blob from
+     another library also made get_headers fail and silently fall
+     back to the legacy v1 shared-identity GET; v1 fallback removed
+     (all 8 candidates are v3) and get_headers 5xx is asked again
+     up to 3 times, verbatim SideInstaller.
+   - Identifier wire format stays hex (anisette-v3 protocol);
+     SideInstaller sends base64. Both are accepted by the servers;
+     not changed. Identifier itself is UUID() (version/variant bits
+     fixed) vs 16 random bytes; device id derived from it either way.
+
 s2k/s2k_fo handling and lowercase Apple ID already match upstream.
 """
 from pathlib import Path
@@ -98,9 +124,17 @@ def apply_sidesign(sign):
             '        let clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo\n'
             '        let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)\n',
             '        let clientInfo = Self.normalizedClientInfo(headers?.clientInfo ?? Constants.Anisette.defaultClientInfo)\n'
-            '        var normalizedHeaders = headers\n'
-            '        normalizedHeaders?.clientInfo = clientInfo\n'
-            '        normalizedHeaders?.userAgent = Self.pairedUserAgent(for: clientInfo)\n'
+            '        var normalizedHeaders = headers ?? AnisetteRequestHeaders()\n'
+            '        normalizedHeaders.clientInfo = clientInfo\n'
+            '        normalizedHeaders.userAgent = Self.pairedUserAgent(for: clientInfo)\n'
+            '        // SideInstaller provisioning_headers: MD-LU is hex(SHA256 of\n'
+            '        // the 16 identifier bytes), device id the identifier as a\n'
+            '        // lowercase UUID. AnisetteKit defaults MD-LU to a constant\n'
+            '        // (...0001) shared by every identity, which SPIM answers 503.\n'
+            '        let identifierBytes = withUnsafeBytes(of: identifier.uuid) { Data($0) }\n'
+            '        normalizedHeaders.localUserID = SHA256.hash(data: identifierBytes).map { String(format: "%02x", $0) }.joined()\n'
+            '        normalizedHeaders.deviceID = identifier.uuidString.lowercased()\n'
+            '        normalizedHeaders.accept = "text/x-xml-plist"\n'
             '        let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)\n')
     replace(sign, 'Sources/Anisette/AnisetteDataManager.swift',
             '                storage: .memory(existingBlob: existingAdiBlob),\n'
@@ -149,7 +183,9 @@ def apply_sidesign(sign):
             '            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)\n',
             '            var anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)\n'
             '            anisetteData.clientInfo = Self.normalizedClientInfo(anisetteData.clientInfo)\n'
-            '            anisetteData.userAgent = Self.pairedUserAgent(for: anisetteData.clientInfo)\n')
+            '            anisetteData.userAgent = Self.pairedUserAgent(for: anisetteData.clientInfo)\n'
+            '            anisetteData.localUserID = normalizedHeaders.localUserID ?? anisetteData.localUserID\n'
+            '            anisetteData.deviceID = normalizedHeaders.deviceID ?? anisetteData.deviceID\n')
 
     # 1c. AnisetteClient itself (PTM/TK provisioning fetch) must present
     # the paired user agent, not the default UA mismatched with the
@@ -170,6 +206,63 @@ def apply_sidesign(sign):
             '                provisioningDir: targetProvDir,\n'
             '                clientInfo: clientInfo,\n'
             '                userAgent: Self.pairedUserAgent(for: clientInfo),\n')
+
+    # 9b. get_headers: 5xx asked again up to 3 times (verbatim
+    # SideInstaller), and no legacy v1 fallback -- a stale adi.pb from
+    # another library made v3 fail and silently downgraded to the v1
+    # shared-identity GET. All candidate servers are v3; failure must
+    # surface so the sign-in loop provisions a fresh identity.
+    replace(sign, 'Sources/Anisette/RemoteAnisetteDataProvider.swift',
+            '                if let (data, response) = try? await URLSession.shared.data(for: postReq),\n'
+            '                   let httpResp = response as? HTTPURLResponse, httpResp.isSuccess,\n'
+            '                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {\n'
+            '                    if let result = json["result"], result == "GetHeadersError" {\n'
+            '                        let msg = json["message"] ?? "GetHeadersError"\n'
+            '                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)\n'
+            '                    }\n'
+            '                    return try AnisetteDataResponse(from: json)\n'
+            '                }\n',
+            '                var asked = 0\n'
+            '                while true {\n'
+            '                    asked += 1\n'
+            '                    let (data, response) = try await URLSession.shared.data(for: postReq)\n'
+            '                    let status = (response as? HTTPURLResponse)?.statusCode ?? -1\n'
+            '                    if status >= 500 && asked < 3 {\n'
+            '                        try? await Task.sleep(nanoseconds: 1_000_000_000)\n'
+            '                        continue\n'
+            '                    }\n'
+            '                    guard (200..<300).contains(status),\n'
+            '                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {\n'
+            '                        throw AnisetteError.badServerResponse(statusCode: status, payload: String(data: data, encoding: .utf8) ?? "")\n'
+            '                    }\n'
+            '                    if let result = json["result"], result == "GetHeadersError" {\n'
+            '                        let msg = json["message"] ?? "GetHeadersError"\n'
+            '                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)\n'
+            '                    }\n'
+            '                    return try AnisetteDataResponse(from: json)\n'
+            '                }\n')
+    replace(sign, 'Sources/Anisette/RemoteAnisetteDataProvider.swift',
+            '        // 2. Fallback to legacy v1 root GET\n'
+            '        var request = URLRequest(url: serverURL)\n'
+            '        request.cachePolicy = .reloadIgnoringLocalCacheData\n'
+            '        request.timeoutInterval = Constants.Anisette.remoteRequestTimeout\n'
+            '\n'
+            '        let (data, response) = try await URLSession.shared.data(for: request)\n'
+            '        guard let httpResp = response as? HTTPURLResponse, httpResp.isSuccess else {\n'
+            '            let status = (response as? HTTPURLResponse)?.statusCode ?? -1\n'
+            '            let payload = String(data: data, encoding: .utf8) ?? ""\n'
+            '            throw AnisetteError.badServerResponse(statusCode: status, payload: payload)\n'
+            '        }\n'
+            '\n'
+            '        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: String] else {\n'
+            '            throw AnisetteError.invalidAnisetteData\n'
+            '        }\n'
+            '\n'
+            '        return try AnisetteDataResponse(from: json)\n',
+            '        // No legacy v1 fallback: every candidate server is v3, and\n'
+            '        // the v1 shared identity cannot sign in. Surface the failure\n'
+            '        // so the caller provisions a fresh identity instead.\n'
+            '        throw AnisetteError.badServerResponse(statusCode: -1, payload: "GetHeadersError: no adi_pb for v3 get_headers")\n')
 
     # 8a. get_headers timeout 20s, verbatim SideInstaller remote_v3.
     replace(sign, 'Sources/Constants.swift',
@@ -357,13 +450,14 @@ def apply_sidestore(root):
             '        // order, MAX_IDENTITIES 20 identities per server, identity refused\n'
             '        // at init (-29004 etc.) -> next identity; server timeout (-1001)\n'
             '        // -> skip that server for the rest of the run, next server.\n'
-            '        // After two servers refuse all 20 identities, stop (AppleRefusals).\n'
+            '        // Continue through all 8 servers: later ones report other\n'
+            '        // libraries/clients (jkcoxson newerMac, Windows ADI). SPIM 503\n'
+            '        // is a refused identity, retryable next identity/server.\n'
             '        let candidateServers = ["https://ani.iloader.app", "https://new.ani.sidestore.io",\n'
             '                                "https://ani3.stikstore.app", "https://ani2.stikstore.app",\n'
             '                                "https://ani2.iloader.app", "https://mac-ani.jkcoxson.com",\n'
             '                                "https://ani.jkcoxson.com", "https://win.ani.sidestore.io"]\n'
             '        var lastError: Error?\n'
-            '        var exhaustedServers = 0\n'
             '        defer { UserDefaults.standard.removeObject(forKey: "anisetteServerOverride") }\n'
             '        for server in candidateServers {\n'
             '            UserDefaults.standard.set(server, forKey: "anisetteServerOverride")\n'
@@ -382,7 +476,7 @@ def apply_sidestore(root):
             '                        || description.contains("-45063") || description.contains("Pending ADI")\n'
             '                        || description.contains("401") || description.contains("GetHeadersError")\n'
             '                        || description.contains("bad response") || description.contains("cancelled")\n'
-            '                        || description.contains("503")\n'
+            '                        || description.contains("503") || description.contains("SPIM")\n'
             '                    guard timedOut || refusedIdentity else { throw error }\n'
             '                    lastError = error\n'
             '                    debugLog("[SignInOperation] \\(host) attempt \\(attempt)/20 failed (\\(description))")\n'
@@ -391,10 +485,8 @@ def apply_sidestore(root):
             '                    SideSign.AnisetteDataManager.shared.clearCache()\n'
             '                    SideSign.AnisetteDataManager.cancelPendingProvisioning()\n'
             '                    if timedOut { serverDone = true; break }\n'
-            '                    if attempt == 20 { exhaustedServers += 1 }\n'
             '                }\n'
             '            }\n'
-            '            if exhaustedServers >= 2 { break }\n'
             '            _ = serverDone\n'
             '        }\n'
             '        throw lastError ?? SideSign.AnisetteError.allServersFailed\n'
