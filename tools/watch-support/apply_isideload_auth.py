@@ -182,19 +182,33 @@ SIGNIN = r'''    private func signIn(appleID: String, password: String) async th
                 let result = try await Task.detached(priority: .userInitiated) {
                     try isideloadSignIn(appleID: appleID, password: password, server: server, handler: handler)
                 }.value
-                if !result.identifier.isEmpty { AnisetteConfigManager.shared.anisetteIdentifier = result.identifier }
+                // isideload returns identifier/adi_pb base64; AnisetteKit
+                // expects identifier as a UUID string. Storing base64 made
+                // every later get_headers fail -45061 (not provisioned).
+                if let raw = Data(base64Encoded: result.identifier), raw.count == 16 {
+                    let uuid = raw.withUnsafeBytes { NSUUID(uuidBytes: $0.baseAddress!.assumingMemoryBound(to: UInt8.self)) }
+                    AnisetteConfigManager.shared.anisetteIdentifier = uuid.uuidString
+                } else if !result.identifier.isEmpty {
+                    AnisetteConfigManager.shared.anisetteIdentifier = result.identifier
+                }
                 if !result.adiPB.isEmpty { AnisetteConfigManager.shared.anisetteAdiBlob = result.adiPB }
+                // Pin the winning server for all later operations
+                // (refresh/install); the saved server may be dead.
                 UserDefaults.standard.set(server, forKey: "anisetteServerOverride")
+                var fetchedData: ALTAnisetteData?
+                for _ in 0..<3 {
+                    if let fetched = try? await self.getAnisetteData() { fetchedData = fetched; break }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
                 let anisetteData: ALTAnisetteData
-                if let fetched = try? await self.getAnisetteData() {
-                    anisetteData = fetched
+                if let fetchedData {
+                    anisetteData = fetchedData
                 } else {
                     anisetteData = ALTAnisetteData(machineID: "", oneTimePassword: "", localUserID: "",
                                                    routingInfo: "", deviceID: "", serialNumber: "",
                                                    clientInfo: "", userAgent: "", clientTime: "",
                                                    locale: "", timeZone: "")
                 }
-                UserDefaults.standard.removeObject(forKey: "anisetteServerOverride")
                 let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
                 let session = ALTAppleAPISession(
                     dsid: result.adsid,
