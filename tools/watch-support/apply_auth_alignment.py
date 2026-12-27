@@ -58,6 +58,18 @@ rust-core/vendor/isideload, Sidelight docs/sign-in.md + apple-changes.md):
    -45063) -> next identity, next server. No nested provisioning
    retry, no per-identity server failover.
 
+8. Verbatim port of SideInstaller 2.7.1 (FrizzleM/SideInstaller,
+   ios-app/AnisetteServers.swift + rust-core/vendor/isideload): server
+   order macADIOrder ani.iloader.app, new.ani.sidestore.io,
+   ani3.stikstore.app, ani2.stikstore.app, ani2.iloader.app, then
+   newerMacADIOrder mac-ani.jkcoxson.com, ani.jkcoxson.com, then
+   Windows win.ani.sidestore.io (lillq pool omitted: source notes it
+   offline indefinitely); MAX_IDENTITIES 20 per server; get_headers
+   timeout 20s, client_info/provisioning-socket timeout 30s; identity
+   refused at init -> next identity; -1001 timeout -> next server,
+   skipping it for the rest of the run. Incorporation per SideInstaller
+   License (non-commercial, attribution in SIDEINSTALLER-NOTICE.md).
+
 s2k/s2k_fo handling and lowercase Apple ID already match upstream.
 """
 from pathlib import Path
@@ -159,6 +171,11 @@ def apply_sidesign(sign):
             '                clientInfo: clientInfo,\n'
             '                userAgent: Self.pairedUserAgent(for: clientInfo),\n')
 
+    # 8a. get_headers timeout 20s, verbatim SideInstaller remote_v3.
+    replace(sign, 'Sources/Constants.swift',
+            '        public static let remoteRequestTimeout: TimeInterval    = 15.0\n',
+            '        public static let remoteRequestTimeout: TimeInterval    = 20.0\n')
+
     # 2. App identity headers on 2FA requests as well.
     replace(sign, 'Sources/DeveloperPortal/Authentication.swift',
             '            "X-Apple-App-Info": h.grandSlam.authApp,\n'
@@ -206,7 +223,7 @@ def apply_sidesign(sign):
             '        let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)\n'
             '        webSocketTask.resume()\n'
             '        let timeoutTask = Task {\n'
-            '            try? await Task.sleep(nanoseconds: 60_000_000_000)\n'
+            '            try? await Task.sleep(nanoseconds: 30_000_000_000)\n'
             '            webSocketTask.cancel(with: .goingAway, reason: nil)\n'
             '        }\n'
             '        defer { timeoutTask.cancel() }\n')
@@ -215,7 +232,7 @@ def apply_sidesign(sign):
             '            webSocketTask.cancel(with: .normalClosure, reason: nil)\n'
             '        }\n',
             '        let timeoutTask = Task {\n'
-            '            try? await Task.sleep(nanoseconds: 60_000_000_000)\n'
+            '            try? await Task.sleep(nanoseconds: 30_000_000_000)\n'
             '            webSocketTask.cancel(with: .goingAway, reason: nil)\n'
             '        }\n'
             '        defer {\n'
@@ -326,8 +343,8 @@ def apply_sidestore(root):
             '            servers: UserDefaults.standard.disableAnisetteRotation ? [servers[startIndex]] : servers,\n',
             '            servers: [servers[0]],\n')
 
-    # 3b. Single interleaved loop: provision one fresh identity, try
-    # GrandSlam sign-in with it, refused -> next identity (40 total).
+    # 3b. SideInstaller 2.7.1 loop verbatim: candidates order, 20
+    # identities per server, -1001 skips server, stop after 2 exhausted.
     replace(root, 'SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift',
             '    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {\n'
             '        self.appleIDEmailAddress = appleID\n'
@@ -336,37 +353,49 @@ def apply_sidestore(root):
             '    private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {\n'
             '        self.appleIDEmailAddress = appleID\n'
             '\n'
-            '        // One identity -> sign in -> refused -> next identity, like\n'
-            '        // siboot. Apple refuses most new machine identities\n'
-            '        // (-29004 at GrandSlam, PTM/TK 401 / -45061 / -45063 during\n'
-            '        // provisioning, -20970 / -1011 / -999 / 503 as bad-identity\n'
-            '        // answers); each attempt provisions a fresh identity on\n'
-            '        // the next anisette server and immediately tries sign-in.\n'
-            '        let signInDeadline = Date().addingTimeInterval(300)\n'
+            '        // SideInstaller 2.7.1 verbatim structure: servers in candidates\n'
+            '        // order, MAX_IDENTITIES 20 identities per server, identity refused\n'
+            '        // at init (-29004 etc.) -> next identity; server timeout (-1001)\n'
+            '        // -> skip that server for the rest of the run, next server.\n'
+            '        // After two servers refuse all 20 identities, stop (AppleRefusals).\n'
+            '        let candidateServers = ["https://ani.iloader.app", "https://new.ani.sidestore.io",\n'
+            '                                "https://ani3.stikstore.app", "https://ani2.stikstore.app",\n'
+            '                                "https://ani2.iloader.app", "https://mac-ani.jkcoxson.com",\n'
+            '                                "https://ani.jkcoxson.com", "https://win.ani.sidestore.io"]\n'
             '        var lastError: Error?\n'
-            '        for attempt in 1...40 {\n'
-            '            NotificationCenter.default.post(name: Notification.Name("SideStoreSignInProgress"), object: "登入中 \(attempt)/40")\n'
-            '            do {\n'
-            '                return try await self.signInOnce(appleID: appleID, password: password)\n'
-            '            } catch {\n'
-            '                let description = "\\(error)"\n'
-            '                let refusedIdentity = description.contains("-29004") || description.contains("-20970")\n'
-            '                    || description.contains("-1011") || description.contains("-999")\n'
-            '                    || description.contains("-22410") || description.contains("-45061")\n'
-            '                    || description.contains("-45063") || description.contains("Pending ADI")\n'
-            '                    || description.contains("401") || description.contains("GetHeadersError")\n'
-            '                    || description.contains("bad response") || description.contains("cancelled")\n'
-            '                    || description.contains("503")\n'
-            '                guard refusedIdentity, attempt < 40 else { throw error }\n'
-            '                if Date() >= signInDeadline { throw NSError(domain: "SideStoreSignIn", code: -1001, userInfo: [NSLocalizedDescriptionKey: "登入逾時（300 秒）：\\(description)"]) }\n'
-            '                lastError = error\n'
-            '                debugLog("[SignInOperation] Identity refused (\\(description)); next identity \\(attempt + 1)/40")\n'
-            '                AnisetteConfigManager.shared.anisetteAdiBlob = nil\n'
-            '                AnisetteConfigManager.shared.anisetteIdentifier = nil\n'
-            '                SideSign.AnisetteDataManager.shared.clearCache()\n'
-            '                SideSign.AnisetteDataManager.cancelPendingProvisioning()\n'
-            '                try? await Task.sleep(nanoseconds: 300_000_000)\n'
+            '        var exhaustedServers = 0\n'
+            '        defer { UserDefaults.standard.removeObject(forKey: "anisetteServerOverride") }\n'
+            '        for server in candidateServers {\n'
+            '            UserDefaults.standard.set(server, forKey: "anisetteServerOverride")\n'
+            '            let host = URL(string: server)?.host ?? server\n'
+            '            var serverDone = false\n'
+            '            for attempt in 1...20 {\n'
+            '                NotificationCenter.default.post(name: Notification.Name("SideStoreSignInProgress"), object: "登入中 \\(host) \\(attempt)/20")\n'
+            '                do {\n'
+            '                    return try await self.signInOnce(appleID: appleID, password: password)\n'
+            '                } catch {\n'
+            '                    let description = "\\(error)"\n'
+            '                    let timedOut = description.contains("-1001") || description.contains("timed out")\n'
+            '                    let refusedIdentity = description.contains("-29004") || description.contains("-20970")\n'
+            '                        || description.contains("-1011") || description.contains("-999")\n'
+            '                        || description.contains("-22410") || description.contains("-45061")\n'
+            '                        || description.contains("-45063") || description.contains("Pending ADI")\n'
+            '                        || description.contains("401") || description.contains("GetHeadersError")\n'
+            '                        || description.contains("bad response") || description.contains("cancelled")\n'
+            '                        || description.contains("503")\n'
+            '                    guard timedOut || refusedIdentity else { throw error }\n'
+            '                    lastError = error\n'
+            '                    debugLog("[SignInOperation] \\(host) attempt \\(attempt)/20 failed (\\(description))")\n'
+            '                    AnisetteConfigManager.shared.anisetteAdiBlob = nil\n'
+            '                    AnisetteConfigManager.shared.anisetteIdentifier = nil\n'
+            '                    SideSign.AnisetteDataManager.shared.clearCache()\n'
+            '                    SideSign.AnisetteDataManager.cancelPendingProvisioning()\n'
+            '                    if timedOut { serverDone = true; break }\n'
+            '                    if attempt == 20 { exhaustedServers += 1 }\n'
+            '                }\n'
             '            }\n'
+            '            if exhaustedServers >= 2 { break }\n'
+            '            _ = serverDone\n'
             '        }\n'
             '        throw lastError ?? SideSign.AnisetteError.allServersFailed\n'
             '    }\n'
@@ -381,15 +410,15 @@ def apply_sidestore(root):
             '        let serverUrlStrings = await AnisetteServersManager.shared.getActiveServerURLs()\n'
             '        let servers = serverUrlStrings.compactMap { URL(string: $0) }\n',
             '        let serverUrlStrings = await AnisetteServersManager.shared.getActiveServerURLs()\n'
-            '        let preferred = ["https://mac-ani.jkcoxson.com", "https://ani.jkcoxson.com", "https://new.ani.sidestore.io"]\n'
-            '        // Ignore saved server (anisette.lillq.me is dead: client_info 404,\n'
-            '        // provisioning WebSocket handshake fails -1011 and retries never\n'
-            '        // advanced). Always use working list, rotate first server per\n'
-            '        // sign-in attempt so a bad server fails over immediately.\n'
-            '        let rotation = UserDefaults.standard.integer(forKey: "anisetteRotation")\n'
-            '        UserDefaults.standard.set(rotation + 1, forKey: "anisetteRotation")\n'
-            '        let start = rotation % preferred.count\n'
-            '        let ordered: [String] = Array(preferred[start...]) + Array(preferred[..<start])\n'
+            '        // SideInstaller 2.7.1 candidates order verbatim: macADIOrder,\n'
+            '        // then newerMacADIOrder (jkcoxson), then Windows ADI. Saved\n'
+            '        // server ignored (anisette.lillq.me dead). Sign-in sets\n'
+            '        // anisetteServerOverride to pin one server for its 20 identities.\n'
+            '        let preferred = ["https://ani.iloader.app", "https://new.ani.sidestore.io",\n'
+            '                         "https://ani3.stikstore.app", "https://ani2.stikstore.app",\n'
+            '                         "https://ani2.iloader.app", "https://mac-ani.jkcoxson.com",\n'
+            '                         "https://ani.jkcoxson.com", "https://win.ani.sidestore.io"]\n'
+            '        let ordered: [String] = UserDefaults.standard.string(forKey: "anisetteServerOverride").map { [$0] } ?? preferred\n'
             '        let servers = ordered.compactMap { URL(string: $0) }\n')
     replace(root, 'SideStore/Core/Anisette/AnisetteProvider.swift',
             '        let lastServer = UserDefaults.standard.menuAnisetteURL\n'
