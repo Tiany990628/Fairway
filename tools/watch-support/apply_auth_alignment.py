@@ -388,7 +388,8 @@ def apply_sidestore(root):
             '        // sign-in attempt so a bad server fails over immediately.\n'
             '        let rotation = UserDefaults.standard.integer(forKey: "anisetteRotation")\n'
             '        UserDefaults.standard.set(rotation + 1, forKey: "anisetteRotation")\n'
-            '        let ordered = Array(preferred[rotation % preferred.count...] + preferred[..<(rotation % preferred.count)])\n'
+            '        let start = rotation % preferred.count\n'
+            '        let ordered: [String] = Array(preferred[start...]) + Array(preferred[..<start])\n'
             '        let servers = ordered.compactMap { URL(string: $0) }\n')
     replace(root, 'SideStore/Core/Anisette/AnisetteProvider.swift',
             '        let lastServer = UserDefaults.standard.menuAnisetteURL\n'
