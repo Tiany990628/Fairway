@@ -37,6 +37,11 @@ pub struct AnisetteData {
 
 // Some headers don't seem to be required. I guess not including them is technically more efficient soooo
 impl AnisetteData {
+    pub fn machine_id(&self) -> &str { &self.machine_id }
+    pub fn one_time_password(&self) -> &str { &self.one_time_password }
+    pub fn device_id(&self) -> &str { &self.device_unique_identifier }
+    pub fn local_user_id(&self) -> &str { &self._local_user_id }
+
     pub fn get_headers(&self) -> HashMap<String, String> {
         //let dt: DateTime<Utc> = Utc::now().round_subsecs(0);
 

@@ -5,6 +5,7 @@
 //! ../../SIDEINSTALLER-NOTICE.md for attribution and changes.
 
 mod account;
+mod anisette_headers;
 mod apple_session;
 mod client_config;
 mod error_text;
@@ -76,4 +77,19 @@ pub unsafe extern "C" fn si_signing_account(
 #[no_mangle]
 pub unsafe extern "C" fn si_sign_session_free(session: *mut SignSession) {
     account::sign_session_free(session)
+}
+
+/// Anisette headers JSON via the embedded engine (bypasses AnisetteKit).
+/// See `anisette_headers::anisette_headers`.
+///
+/// # Safety
+/// See `anisette_headers::anisette_headers`.
+#[no_mangle]
+pub unsafe extern "C" fn si_anisette_headers(
+    server: *const c_char,
+    storage_dir: *const c_char,
+    out_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    anisette_headers::anisette_headers(server, storage_dir, out_json, out_error)
 }

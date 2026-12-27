@@ -182,19 +182,18 @@ SIGNIN = r'''    private func signIn(appleID: String, password: String) async th
                 let result = try await Task.detached(priority: .userInitiated) {
                     try isideloadSignIn(appleID: appleID, password: password, server: server, handler: handler)
                 }.value
-                // isideload returns identifier/adi_pb base64; AnisetteKit
-                // expects identifier as a UUID string. Storing base64 made
-                // every later get_headers fail -45061 (not provisioned).
-                if let raw = Data(base64Encoded: result.identifier), raw.count == 16 {
-                    let uuid = raw.withUnsafeBytes { NSUUID(uuidBytes: $0.baseAddress!.assumingMemoryBound(to: UInt8.self)) }
-                    AnisetteConfigManager.shared.anisetteIdentifier = uuid.uuidString
-                } else if !result.identifier.isEmpty {
-                    AnisetteConfigManager.shared.anisetteIdentifier = result.identifier
-                }
-                if !result.adiPB.isEmpty { AnisetteConfigManager.shared.anisetteAdiBlob = result.adiPB }
+                // AnisetteKit bypassed entirely: AnisetteProvider fetches
+                // headers through the embedded isideload core, which keeps
+                // its own provisioned identity on disk.
                 // Pin the winning server for all later operations
                 // (refresh/install); the saved server may be dead.
                 UserDefaults.standard.set(server, forKey: "anisetteServerOverride")
+                // Persist account before any anisette fetch, so a headers
+                // failure can never lose a successful sign-in.
+                AuthManager.shared.adsid = result.adsid
+                AuthManager.shared.xcodeToken = result.token
+                AuthManager.shared.currentAppleID = appleID
+                AuthManager.shared.password = password
                 var fetchedData: ALTAnisetteData?
                 for _ in 0..<3 {
                     if let fetched = try? await self.getAnisetteData() { fetchedData = fetched; break }
@@ -238,6 +237,91 @@ SIGNIN = r'''    private func signIn(appleID: String, password: String) async th
 '''
 
 
+PROVIDER = r'''//
+//  AnisetteProvider.swift
+//  SideStore
+//
+//  Replaced by the Fairway overlay: anisette data comes from the embedded
+//  SideInstaller isideload Rust core (si_anisette_headers), never from
+//  AnisetteKit. See tools/watch-support/SIDEINSTALLER-NOTICE.md.
+//
+
+import Foundation
+import SideSign
+
+@_silgen_name("si_anisette_headers")
+private func si_anisette_headers(_ server: UnsafePointer<CChar>, _ storageDir: UnsafePointer<CChar>,
+                                 _ outJSON: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>,
+                                 _ outError: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32
+
+@_silgen_name("si_string_free")
+private func si_string_free_provider(_ p: UnsafeMutablePointer<CChar>?)
+
+enum AnisetteProvider {
+    static func fetch(handler: AnisetteServerHandler? = nil) async throws -> ALTAnisetteData {
+        var servers = ["https://ani.iloader.app", "https://new.ani.sidestore.io",
+                       "https://ani3.stikstore.app", "https://ani2.stikstore.app",
+                       "https://ani2.iloader.app", "https://mac-ani.jkcoxson.com",
+                       "https://ani.jkcoxson.com", "https://win.ani.sidestore.io"]
+        if let pinned = UserDefaults.standard.string(forKey: "anisetteServerOverride") {
+            servers.removeAll { $0 == pinned }
+            servers.insert(pinned, at: 0)
+        }
+        var lastError: Error?
+        for server in servers {
+            do {
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try fetchViaCore(server: server)
+                }.value
+                UserDefaults.standard.set(server, forKey: "anisetteServerOverride")
+                return data
+            } catch {
+                debugLog("[AnisetteProvider] isideload headers via \(server) failed: \(error)")
+                lastError = error
+            }
+        }
+        throw lastError ?? NSError(domain: "IsideloadAnisette", code: 1,
+                                   userInfo: [NSLocalizedDescriptionKey: "anisette headers failed on all servers"])
+    }
+
+    private static func fetchViaCore(server: String) throws -> ALTAnisetteData {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let storage = support.appendingPathComponent("SideInstallerCore", isDirectory: true)
+        try? FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
+        var jsonPtr: UnsafeMutablePointer<CChar>?
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let rc = si_anisette_headers(server, storage.path, &jsonPtr, &errorPtr)
+        guard rc == 0, let jsonPtr else {
+            let message = errorPtr.map { String(cString: $0) } ?? "anisette headers failed (rc=\(rc))"
+            if let errorPtr { si_string_free_provider(errorPtr) }
+            throw NSError(domain: "IsideloadAnisette", code: Int(rc),
+                          userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        let json = String(cString: jsonPtr)
+        si_string_free_provider(jsonPtr)
+        let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+        func field(_ key: String) -> String { obj[key] as? String ?? "" }
+        guard !field("machineID").isEmpty, !field("oneTimePassword").isEmpty else {
+            throw NSError(domain: "IsideloadAnisette", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "anisette headers missing machineID/oneTimePassword"])
+        }
+        return ALTAnisetteData(
+            machineID: field("machineID"),
+            oneTimePassword: field("oneTimePassword"),
+            localUserID: field("localUserID"),
+            routingInfo: field("routingInfo"),
+            deviceID: field("deviceID"),
+            serialNumber: field("serialNumber"),
+            clientInfo: field("clientInfo"),
+            userAgent: field("userAgent"),
+            clientTime: field("clientTime"),
+            locale: field("locale"),
+            timeZone: field("timeZone"))
+    }
+}
+'''
+
+
 def apply(store: Path):
     path = store / 'SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift'
     text = path.read_text(encoding='utf-8')
@@ -249,6 +333,11 @@ def apply(store: Path):
     if 'MARK: - Embedded SideInstaller' not in text:
         text += WRAPPER
     path.write_text(text, encoding='utf-8', newline='\n')
+
+    # Bypass AnisetteKit entirely: every anisette request goes through
+    # the embedded isideload core (AnisetteKit get_headers = -45061).
+    provider = store / 'SideStore/Core/Anisette/AnisetteProvider.swift'
+    provider.write_text(PROVIDER, encoding='utf-8', newline='\n')
 
     xcconfig = store / 'xcconfigs/AltStore.xcconfig'
     config = xcconfig.read_text(encoding='utf-8')
