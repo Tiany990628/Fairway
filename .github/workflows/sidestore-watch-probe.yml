@@ -55,6 +55,16 @@ jobs:
           python3 tools/watch-support/apply_auto_udid.py build/SideStore build/SideStore/NativeIDeviceSource
           python3 tools/watch-support/apply_livecontainer_fallback.py build/SideStore
           python3 tools/watch-support/apply_auth_alignment.py build/SideStore build/SideStore/Dependencies/SideSign
+          python3 tools/watch-support/apply_isideload_auth.py build/SideStore
+      - name: Build embedded SideInstaller isideload sign-in core
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: '17.0'
+        run: |
+          set -o pipefail
+          cargo build --manifest-path tools/watch-support/sideinstaller-core/Cargo.toml --release --target aarch64-apple-ios 2>&1 | tee build/isideload-core-build.log
+          mkdir -p build/SideStore/SideInstallerCore
+          cp tools/watch-support/sideinstaller-core/target/aarch64-apple-ios/release/libsideinstaller_ffi.a build/SideStore/SideInstallerCore/
+          ls -lh build/SideStore/SideInstallerCore/
       - name: Native Watch unit tests
         working-directory: build/SideStore/NativeIDeviceSource
         env:
